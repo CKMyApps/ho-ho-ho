@@ -148,6 +148,7 @@ button:disabled { cursor: default; opacity: .55; }
 .message { font-size: .87rem; min-height: 1.4em; margin: 9px 0; color: var(--gold); text-align: center; }
 .controls { display: flex; justify-content: center; flex-wrap: wrap; gap: 6px; }
 .controls button { font-size: .8rem; touch-action: none; white-space: nowrap; }
+.controls #left, .controls #right { user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }
 kbd { font: inherit; font-weight: 700; color: var(--gold); margin-right: 5px; }
 .key-note { margin: 8px 0 0; text-align: center; }
 footer { border-top: 1px solid var(--line); padding-top: 13px; }
@@ -390,6 +391,7 @@ let lastFrame = null;
 let frameRequest = 0;
 let notice = "Deliver one gift to each house.";
 const steeringInputs = new Map();
+const steeringPointers = new Map();
 const moveKeys = new Map([["ArrowLeft", -1], ["KeyZ", -1], ["ArrowRight", 1], ["KeyX", 1]]);
 const directionButtons = new Map([[element("left"), -1], [element("right"), 1]]);
 
@@ -397,6 +399,21 @@ function setSteering(input, direction) {
   if (steeringInputs.get(input) === direction) return;
   steeringInputs.delete(input);
   if (direction) steeringInputs.set(input, direction);
+}
+
+function releaseSteeringPointer(id) {
+  const owner = steeringPointers.get(id);
+  steeringPointers.delete(id);
+  steeringInputs.delete(id);
+  // Clear ownership before releasing capture, which can dispatch another event.
+  try {
+    if (owner?.hasPointerCapture?.(id)) owner.releasePointerCapture(id);
+  } catch { /* The browser may already have ended the pointer. */ }
+}
+
+function clearSteering() {
+  steeringInputs.clear();
+  for (const id of steeringPointers.keys()) releaseSteeringPointer(id);
 }
 
 const sprite = new Image();
@@ -457,7 +474,7 @@ function startPlaying() {
 function stopPlaying() {
   active = false;
   cancelAnimationFrame(frameRequest);
-  steeringInputs.clear();
+  clearSteering();
   music.pause();
   setControls(false);
 }
@@ -567,28 +584,45 @@ document.addEventListener("keydown", event => {
   }
 });
 window.addEventListener("keyup", event => steeringInputs.delete(event.code), true);
-window.addEventListener("blur", () => steeringInputs.clear());
-window.addEventListener("pagehide", () => steeringInputs.clear());
+window.addEventListener("blur", clearSteering);
+window.addEventListener("pagehide", clearSteering);
 document.addEventListener("visibilitychange", () => {
-  if (document.hidden && active) togglePause();
+  if (!document.hidden) return;
+  if (active) togglePause();
+  else clearSteering();
 });
 
 for (const [control, direction] of directionButtons) {
   control.addEventListener("pointerdown", event => {
-    if (!active || event.button !== 0) return;
+    if (!active || event.button !== 0 || steeringPointers.has(event.pointerId)) return;
     event.preventDefault();
-    control.setPointerCapture(event.pointerId);
+    steeringPointers.set(event.pointerId, control);
     setSteering(event.pointerId, direction);
+    try { control.setPointerCapture?.(event.pointerId); }
+    catch { /* Still handle global release and leave if capture fails. */ }
   });
-  control.addEventListener("pointermove", event => {
-    if (!active || !control.hasPointerCapture(event.pointerId)) return;
-    const target = document.elementFromPoint(event.clientX, event.clientY)?.closest("button");
-    setSteering(event.pointerId, event.buttons & 1 ? directionButtons.get(target) : 0);
+  control.addEventListener("lostpointercapture", event => {
+    if (steeringPointers.get(event.pointerId) === control) releaseSteeringPointer(event.pointerId);
   });
-  control.addEventListener("lostpointercapture", event => steeringInputs.delete(event.pointerId));
+  control.addEventListener("pointerleave", event => {
+    if (steeringPointers.get(event.pointerId) === control && !control.hasPointerCapture?.(event.pointerId)) {
+      releaseSteeringPointer(event.pointerId);
+    }
+  });
+  control.addEventListener("contextmenu", event => event.preventDefault());
 }
+window.addEventListener("pointermove", event => {
+  // A late move from a blurred or cancelled press must never restart steering.
+  if (!active || !steeringPointers.has(event.pointerId)) return;
+  if (event.pointerType === "mouse" && !(event.buttons & 1)) {
+    releaseSteeringPointer(event.pointerId);
+    return;
+  }
+  const target = document.elementFromPoint(event.clientX, event.clientY)?.closest("button");
+  setSteering(event.pointerId, directionButtons.get(target));
+}, true);
 for (const type of ["pointerup", "pointercancel"]) {
-  window.addEventListener(type, event => steeringInputs.delete(event.pointerId), true);
+  window.addEventListener(type, event => releaseSteeringPointer(event.pointerId), true);
 }
 element("drop").addEventListener("click", drop);
 setControls(false);
